@@ -278,6 +278,7 @@ AWS HealthOmics is available in select AWS regions. Use the GetAHOSupportedRegio
 ## Local file paths
 
 Tool arguments may name local files only when the server runs over stdio, and only inside the allowed folders (default `~/.aws-healthomics-mcp/workdir`, or the folders in `HEALTHOMICS_ALLOWED_LOCAL_DIRS`). Relative paths resolve against the first allowed folder. A path outside them is refused with an error that lists the allowed folders; do not retry with another path outside them. Ask the user to move the file into an allowed folder or to change `HEALTHOMICS_ALLOWED_LOCAL_DIRS`, or pass inline content or an S3 URI instead.
+CWL lint reads `$include`, `$import`, `$mixin`, `run:` and `$schemas` references only from the files submitted for linting; for a multi-file workflow use LintAHOWorkflowBundle.
 """,
     dependencies=[
         'boto3',

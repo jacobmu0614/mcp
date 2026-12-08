@@ -36,6 +36,11 @@ from typing import Tuple
 # Linux PATH_MAX; longer paths cannot be opened anyway.
 _MAX_LOCAL_PATH_LENGTH = 4096
 _PATH_LINE_BREAKS = ('\n', '\r', '\x85', '\u2028', '\u2029')
+# ZIP entry names: characters refused outright, and the characters a look-alike
+# must not normalize (NFKC) to.
+_ZIP_NAME_BAD_CHARS = '<>\\:'
+_ZIP_NAME_LOOKALIKE_TARGETS = '/\\.:'
+_MAX_ZIP_SEGMENT_LENGTH = 255
 
 
 def validate_local_path(path: str) -> None:
@@ -142,8 +147,11 @@ def resolve_allowed_path(path: str) -> Path:
     try:
         resolved = candidate.resolve()
     except (OSError, RuntimeError):
-        # For example a symlink loop.
-        raise ValueError('Path cannot be resolved')
+        # For example a symlink loop. Refuse it like an outside path, so the
+        # caller gets an error instead of the path being used as inline text.
+        if unrestricted:
+            raise ValueError('Path cannot be resolved')
+        raise LocalPathNotAllowedError()
     if not unrestricted and not any(resolved.is_relative_to(base) for base in allowed):
         raise LocalPathNotAllowedError()
     return resolved
@@ -184,33 +192,61 @@ def check_output_suffix(path: Path, suffix: str) -> None:
 def validate_zip_entry_name(name: str) -> None:
     """Validate a file name before it is stored in a ZIP the server builds.
 
-    The name is stored as plain text in the archive, so it must be a relative
-    path without ``..``, backslashes, a drive, control or line-break characters,
-    or ``<``/``>`` (which can carry a ``<?php ... ?>`` payload). Spaces are allowed:
-    real workflow repositories use them.
+    The name is stored as plain text in the archive and may later be extracted on
+    any operating system, so it must be a relative path made of ordinary segments:
+
+    - no ``..`` segment, no leading ``/``, drive or backslash;
+    - no control, line-break or Unicode format characters (category Cf, such as
+      U+202E RIGHT-TO-LEFT OVERRIDE or U+200B ZERO WIDTH SPACE);
+    - no ``<``/``>`` (which can carry a ``<?php ... ?>`` payload) and no ``:``;
+    - no character that NFKC-normalizes to ``/``, a backslash, ``.`` or ``:``
+      (look-alikes such as U+FF0F FULLWIDTH SOLIDUS);
+    - no segment that ends in a dot or a space (Windows drops them), and no
+      segment over 255 characters or name over 4096 characters.
+
+    Spaces inside a name are allowed: real workflow repositories use them.
 
     Raises:
         ValueError: If the name is not allowed.
     """
     if not isinstance(name, str) or name.strip() == '':
         raise ValueError('ZIP entry name must be a non-empty string')
+    shown = repr(name[:100]) + ('...' if len(name) > 100 else '')
+    if len(name) > _MAX_LOCAL_PATH_LENGTH:
+        raise ValueError(f'ZIP entry name is longer than {_MAX_LOCAL_PATH_LENGTH} characters')
     for char in name:
-        if char in '<>\\' or unicodedata.category(char) in ('Cc', 'Zl', 'Zp'):
+        normalized = unicodedata.normalize('NFKC', char)
+        if (
+            char in _ZIP_NAME_BAD_CHARS
+            or unicodedata.category(char) in ('Cc', 'Cf', 'Zl', 'Zp')
+            or (normalized != char and any(c in _ZIP_NAME_LOOKALIKE_TARGETS for c in normalized))
+        ):
             raise ValueError(
-                f'Invalid character {char!r} in ZIP entry name: {name!r}. Names must not '
-                'contain control or line-break characters, backslashes, "<" or ">".'
+                f'Invalid character {char!r} in ZIP entry name: {shown}. Names must not '
+                'contain control, format or line-break characters, backslashes, ":", "<", '
+                '">", or look-alikes of "/", "\\", "." or ":".'
             )
     if name.startswith('/') or os.path.isabs(name) or PureWindowsPath(name).drive:
         raise ValueError(
-            f'Absolute path detected in ZIP entry: {name!r}. ZIP entries must use relative paths.'
+            f'Absolute path detected in ZIP entry: {shown}. ZIP entries must use relative paths.'
         )
     try:
         validate_local_path(name)
     except ValueError:
         raise ValueError(
-            f'Path traversal detected in ZIP entry: {name!r}. '
+            f'Path traversal detected in ZIP entry: {shown}. '
             'ZIP entries must not contain directory traversal sequences.'
         )
+    for segment in name.split('/'):
+        if len(segment) > _MAX_ZIP_SEGMENT_LENGTH:
+            raise ValueError(
+                f'A folder or file name in ZIP entry {shown} is longer than '
+                f'{_MAX_ZIP_SEGMENT_LENGTH} characters'
+            )
+        if segment.endswith(('.', ' ')):
+            raise ValueError(
+                f'A folder or file name in ZIP entry {shown} ends in a dot or a space'
+            )
 
 
 def _write_new_local_file(data: bytes, path: str, suffix: str) -> str:

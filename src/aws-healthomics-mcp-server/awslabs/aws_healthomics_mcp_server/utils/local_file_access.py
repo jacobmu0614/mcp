@@ -37,6 +37,7 @@ import re
 from awslabs.aws_healthomics_mcp_server.consts import (
     ALLOWED_LOCAL_DIRS_ENV,
     DEFAULT_LOCAL_WORKDIR_PARTS,
+    ERROR_LOCAL_FILE_ACCESS_BAD_MODE,
     ERROR_LOCAL_FILE_ACCESS_DISABLED,
     ERROR_LOCAL_FILE_ACCESS_OFF,
     ERROR_LOCAL_PATH_NOT_ALLOWED,
@@ -68,6 +69,9 @@ _local_file_access_allowed = False
 # until startup, so a direct import that enables access still allows nothing.
 _allowed_dirs: Tuple[Path, ...] = ()
 _unrestricted = False
+# Set when HEALTHOMICS_LOCAL_FILE_ACCESS has an unknown value: every local path is
+# refused with this message (fail closed) instead of guessing what was meant.
+_config_error: Optional[str] = None
 
 
 class LocalFileAccessDisabledError(ValueError):
@@ -91,7 +95,9 @@ class LocalPathNotAllowedError(LocalFileAccessDisabledError):
 
     def __init__(self) -> None:
         """Create the error naming the allowed folders, never the requested path."""
-        if _allowed_dirs:
+        if _config_error:
+            super().__init__(_config_error)
+        elif _allowed_dirs:
             super().__init__(
                 ERROR_LOCAL_PATH_NOT_ALLOWED.format(', '.join(str(d) for d in _allowed_dirs))
             )
@@ -109,16 +115,10 @@ def default_local_workdir() -> Path:
     return Path.home().joinpath(*DEFAULT_LOCAL_WORKDIR_PARTS)
 
 
-def _parse_mode(raw: Optional[str]) -> str:
-    """Return the configured mode; unknown values fall back to ``workdir``."""
+def _parse_mode(raw: Optional[str]) -> Optional[str]:
+    """Return the configured mode (default ``workdir``), or ``None`` if unknown."""
     mode = (raw or '').strip().casefold() or LOCAL_FILE_ACCESS_WORKDIR
-    if mode not in LOCAL_FILE_ACCESS_MODES:
-        logger.warning(
-            f'Unknown {LOCAL_FILE_ACCESS_ENV} value {raw!r}; using {LOCAL_FILE_ACCESS_WORKDIR}. '
-            f'Valid values: {", ".join(LOCAL_FILE_ACCESS_MODES)}'
-        )
-        return LOCAL_FILE_ACCESS_WORKDIR
-    return mode
+    return mode if mode in LOCAL_FILE_ACCESS_MODES else None
 
 
 def _parse_allowed_dirs(raw: Optional[str]) -> Tuple[Path, ...]:
@@ -158,12 +158,19 @@ def configure_local_file_access(transport: str) -> None:
     Args:
         transport: The resolved transport mode.
     """
-    global _local_file_access_allowed, _allowed_dirs, _unrestricted
+    global _local_file_access_allowed, _allowed_dirs, _unrestricted, _config_error
     _local_file_access_allowed = transport in LOCAL_TRANSPORTS
     _allowed_dirs = ()
     _unrestricted = False
+    _config_error = None
     if _local_file_access_allowed:
-        mode = _parse_mode(os.environ.get(LOCAL_FILE_ACCESS_ENV))
+        raw_mode = os.environ.get(LOCAL_FILE_ACCESS_ENV)
+        mode = _parse_mode(raw_mode)
+        if mode is None:
+            # Fail closed: a typo such as "no_access" must not widen access.
+            _config_error = ERROR_LOCAL_FILE_ACCESS_BAD_MODE.format(raw_mode)
+            logger.error(_config_error)
+            return
         if mode == LOCAL_FILE_ACCESS_UNRESTRICTED:
             _unrestricted = True
         elif mode == LOCAL_FILE_ACCESS_WORKDIR:

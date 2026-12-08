@@ -781,9 +781,9 @@ steps:
         assert 'WDL linting failed' in result['message']
 
     @pytest.mark.asyncio
-    @patch('tempfile.NamedTemporaryFile')
+    @patch('tempfile.TemporaryDirectory')
     async def test_lint_cwl_tempfile_exception(self, mock_tempfile):
-        """Test CWL linting with temporary file creation error."""
+        """Test CWL linting with temporary folder creation error (single files use one too)."""
         mock_tempfile.side_effect = OSError('No space left on device')
 
         result = await self.cwl_linter.lint_workflow(

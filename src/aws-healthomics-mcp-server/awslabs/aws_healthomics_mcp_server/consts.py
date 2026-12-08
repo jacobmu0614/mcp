@@ -443,6 +443,10 @@ ERROR_LOCAL_FILE_ACCESS_OFF = (
     'Provide inline content or an S3 URI (s3://bucket/key) for input, and an S3 URI '
     'or no output_path for output.'
 )
+ERROR_LOCAL_FILE_ACCESS_BAD_MODE = (
+    f'Local file paths are turned off: {LOCAL_FILE_ACCESS_ENV} has the unknown value {{!r}}. '
+    f'Valid values: {", ".join(LOCAL_FILE_ACCESS_MODES)}. Fix the value and restart the server.'
+)
 ERROR_LOCAL_OUTPUT_SUFFIX = 'Local output_path must end in {}'
 
 ERROR_LINT_UNAVAILABLE_OVER_NETWORK = (

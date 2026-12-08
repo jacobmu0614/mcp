@@ -94,7 +94,8 @@ async def _package(**overrides):
     return await package_workflow(**kwargs)
 
 
-def _zip_entries(b64: str) -> dict:
+def _zip_entries(b64: object) -> dict:
+    assert isinstance(b64, str), b64
     with zipfile.ZipFile(io.BytesIO(base64.b64decode(b64))) as zf:
         return {name: zf.read(name).decode() for name in zf.namelist()}
 
@@ -176,13 +177,22 @@ def test_unrestricted_mode_restores_old_behavior(tmp_path, monkeypatch):
         resolve_allowed_path('../x')
 
 
-def test_unknown_mode_falls_back_to_workdir(tmp_path, monkeypatch):
-    """A typo in the mode keeps confinement on."""
-    monkeypatch.setenv(consts.LOCAL_FILE_ACCESS_ENV, 'unrestriced')
+@pytest.mark.parametrize('typo', ['no_access', 'unrestriced', 'true', 'off'])
+def test_unknown_mode_fails_closed_and_says_why(tmp_path, monkeypatch, typo):
+    """A typo in the mode refuses every local path, naming the bad value."""
+    monkeypatch.setenv(consts.LOCAL_FILE_ACCESS_ENV, typo)
     monkeypatch.setenv(consts.ALLOWED_LOCAL_DIRS_ENV, str(tmp_path))
     configure_local_file_access('stdio')
     assert not local_file_access.is_local_file_access_unrestricted()
-    assert local_file_access.get_allowed_local_dirs() == (tmp_path.resolve(),)
+    assert local_file_access.get_allowed_local_dirs() == ()
+    with pytest.raises(LocalPathNotAllowedError) as excinfo:
+        resolve_allowed_path(str(tmp_path / 'main.wdl'))
+    assert str(excinfo.value) == consts.ERROR_LOCAL_FILE_ACCESS_BAD_MODE.format(typo)
+    assert repr(typo) in str(excinfo.value)
+    # Reconfiguring with a valid value clears the error.
+    monkeypatch.setenv(consts.LOCAL_FILE_ACCESS_ENV, 'workdir')
+    configure_local_file_access('stdio')
+    assert resolve_allowed_path(str(tmp_path / 'main.wdl')) == tmp_path.resolve() / 'main.wdl'
 
 
 @pytest.mark.parametrize('transport', ['streamable-http', 'sse'])
@@ -424,6 +434,18 @@ async def test_symlink_out_of_folder_refused(dirs):
 
 
 @pytest.mark.asyncio
+async def test_symlink_loop_refused_not_packaged(dirs):
+    """A symlink loop, outside or inside the folder, is refused, not used as text."""
+    workdir, outside = dirs
+    (outside / 'loop.wdl').symlink_to(outside / 'loop.wdl')
+    (workdir / 'loop.wdl').symlink_to(workdir / 'loop.wdl')
+    for value in (str(outside / 'loop.wdl'), str(workdir / 'loop.wdl'), 'loop.wdl'):
+        result = await _package(main_file_content=value)
+        assert _error_text(result).startswith('Error resolving main file content:'), value
+        assert not (isinstance(result, str) and result.startswith('UEsD')), value
+
+
+@pytest.mark.asyncio
 async def test_symlink_inside_folder_allowed(dirs):
     """A symlink that stays inside the folder still works."""
     workdir, _ = dirs
@@ -471,6 +493,20 @@ async def test_tilde_and_file_url_not_read(dirs, monkeypatch, value_kind):
         'nel\x85.wdl',
         'ls\u2028.wdl',
         'nul\x00.wdl',
+        'rlo\u202egpj.wdl',
+        'zw\u200bsp.wdl',
+        'bom\ufeff.wdl',
+        'a\uff0fb.wdl',
+        '\uff0e\uff0e/x.wdl',
+        'a\ufe68b.wdl',
+        '.. /x.wdl',
+        'trailing.dot.',
+        'trailing space ',
+        'dir./x.wdl',
+        'main.wdl:evil',
+        'x' * 256,
+        'a/' + 'x' * 256,
+        'a/' * 2049,
         '',
     ],
 )
@@ -488,6 +524,9 @@ async def test_package_allows_real_workflow_names(dirs):
     names = {
         'tasks/align reads.wdl': 'task A {}',
         'conf/base.config': 'x',
+        '.github/workflows/ci.yml': 'x',
+        'na\u00efve/\u65e5\u672c.wdl': 'x',
+        'x' * 255: 'x',
         'bin/run_step.py': 'print(1)',
         'shell.php': 'not run by this server',
     }
@@ -583,6 +622,7 @@ async def test_workflow_folder_inside_packages_and_lints(dirs):
         additional_files={'tasks/align.wdl': 'my workflow/tasks/align.wdl'},
         output_path='out/wf.zip',
     )
+    assert isinstance(result, str), result
     summary = json.loads(result)
     assert summary['status'] == 'success'
     assert summary['output_path'] == str(workdir.resolve() / 'out' / 'wf.zip')
@@ -615,10 +655,13 @@ async def test_workflow_folder_inside_packages_and_lints(dirs):
 # Meta-tests: every write and read goes through the guard
 # ---------------------------------------------------------------------------
 
-# Calls that open, create or change files. Bare names match any receiver;
-# the second set only matches os.<name>(...) or shutil.<name>(...).
+# Calls that create, change or delete files. Bare names match any receiver
+# (so Path.unlink, Path.rename and shutil.rmtree are caught); _OS_FILE_CALLS only
+# match os.<name>(...) or shutil.<name>(...), because names such as 'replace'
+# and 'remove' are also str/list methods. open() and ZipFile() are classified by
+# their mode argument. Known gaps (no type information): Path.replace, aliased
+# or getattr() calls, and writes inside third-party code or subprocesses.
 _FILE_CALLS = {
-    'open',
     'write_text',
     'write_bytes',
     'mkdir',
@@ -630,7 +673,12 @@ _FILE_CALLS = {
     'TemporaryDirectory',
     'mkstemp',
     'mkdtemp',
+    'unlink',
+    'rename',
+    'rmtree',
 }
+# Calls that read a file, for any receiver.
+_READ_CALLS = {'read_text', 'read_bytes'}
 _OS_FILE_CALLS = {
     'rename',
     'replace',
@@ -649,8 +697,9 @@ _OS_FILE_CALLS = {
 # Every function that writes, and why it is safe. The test fails if one is added.
 _ALLOWED_WRITES = {
     ('utils/path_utils.py', '_write_new_local_file'): 'the guarded writer',
+    ('utils/aws_utils.py', 'create_zip_file'): 'ZipFile(..., "w") on an in-memory BytesIO',
     ('tools/workflow_linting.py', '_run_linter_module'): 'server-made temp folder',
-    ('tools/workflow_linting.py', 'lint_workflow'): 'server-made temp file',
+    ('tools/workflow_linting.py', 'lint_workflow'): 'server-made temp file or folder',
     ('tools/workflow_linting.py', 'lint_workflow_bundle'): (
         'server-made temp folder; entries are checked to stay inside it'
     ),
@@ -665,12 +714,23 @@ _CALLER_PATH_READERS = {
 _OTHER_READERS = {
     # The JWT role registry file named by the operator's startup setting.
     ('mechanisms/role_resolver.py', 'get_record'),
+    # ZipFile() read of an in-memory BytesIO.
+    ('utils/content_resolver.py', '_extract_zip_contents'),
 }
 
 
 def _open_mode(call):
-    if len(call.args) >= 2:
-        arg = call.args[1]
+    """Return the mode string of open()/ZipFile(), or None if it is not a constant.
+
+    ``open(p, mode)``, ``io.open(p, mode)`` and ``zipfile.ZipFile(p, mode)`` take the
+    mode second; a method such as ``Path.open(mode)`` takes it first.
+    """
+    target = call.func
+    receiver = getattr(getattr(target, 'value', None), 'id', None)
+    is_method = isinstance(target, ast.Attribute) and receiver not in ('io', 'builtins', 'zipfile')
+    position = 0 if is_method else 1
+    if len(call.args) > position:
+        arg = call.args[position]
         return arg.value if isinstance(arg, ast.Constant) else None
     for kw in call.keywords:
         if kw.arg == 'mode':
@@ -683,33 +743,66 @@ _READS = '<opens-for-read>'
 _WRITES = '<writes-file>'
 
 
+def _scan_source(source: str, rel: str, found: dict) -> dict:
+    """Add {(rel, function): {called names, plus _READS/_WRITES}} for one module."""
+    for func in ast.walk(ast.parse(source)):
+        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for call in ast.walk(func):
+            if not isinstance(call, ast.Call):
+                continue
+            target = call.func
+            name = target.attr if isinstance(target, ast.Attribute) else getattr(target, 'id', '')
+            receiver = getattr(getattr(target, 'value', None), 'id', None)
+            entry = found.setdefault((rel, func.name), set())
+            entry.add(name)
+            if name in ('open', 'ZipFile') and receiver not in ('os',):
+                mode = _open_mode(call)
+                reads = isinstance(mode, str) and not any(c in mode for c in 'wax+')
+                entry.add(_READS if reads else _WRITES)
+            elif name in _READ_CALLS:
+                entry.add(_READS)
+            elif name in _FILE_CALLS or (
+                receiver in ('os', 'shutil') and name in _OS_FILE_CALLS | {'open'}
+            ):
+                entry.add(_WRITES)
+    return found
+
+
 def _file_calls():
     """Return {(module, function): {called names, plus _READS/_WRITES}} for the package."""
     found = {}
     for path in sorted(PACKAGE_ROOT.rglob('*.py')):
         rel = path.relative_to(PACKAGE_ROOT).as_posix()
-        for func in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
-            if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            for call in ast.walk(func):
-                if not isinstance(call, ast.Call):
-                    continue
-                target = call.func
-                name = (
-                    target.attr if isinstance(target, ast.Attribute) else getattr(target, 'id', '')
-                )
-                receiver = getattr(getattr(target, 'value', None), 'id', None)
-                entry = found.setdefault((rel, func.name), set())
-                entry.add(name)
-                if name == 'open' and receiver not in ('os',):
-                    mode = _open_mode(call)
-                    reads = isinstance(mode, str) and not any(c in mode for c in 'wax+')
-                    entry.add(_READS if reads else _WRITES)
-                elif name in _FILE_CALLS or (
-                    receiver in ('os', 'shutil') and name in _OS_FILE_CALLS | {'open'}
-                ):
-                    entry.add(_WRITES)
+        _scan_source(path.read_text(encoding='utf-8'), rel, found)
     return found
+
+
+_SCANNER_SAMPLE = """
+def w_open(p): open(p, 'w')
+def w_path_open(p): p.open('wb')
+def w_makedirs(p): os.makedirs(p)
+def w_zip(p): zipfile.ZipFile(p, 'w')
+def w_zip_kw(p): ZipFile(p, mode='a')
+def w_unlink(p): p.unlink()
+def w_rename(p, q): p.rename(q)
+def w_rmtree(p): shutil.rmtree(p)
+def w_os_replace(p, q): os.replace(p, q)
+def r_read_text(p): p.read_text()
+def r_read_bytes(p): p.read_bytes()
+def r_open(p): open(p)
+def r_zip(p): zipfile.ZipFile(p)
+def none_str_replace(s): s.replace('a', 'b')
+"""
+
+
+def test_scanner_flags_each_kind_of_file_call():
+    """The scanner flags every call kind the meta-tests rely on (and not str.replace)."""
+    found = _scan_source(_SCANNER_SAMPLE, 'sample.py', {})
+    for (_, func), names in found.items():
+        expected = {'w': _WRITES, 'r': _READS}.get(func.split('_')[0])
+        flagged = names & {_READS, _WRITES}
+        assert flagged == ({expected} if expected else set()), func
 
 
 def test_every_server_write_goes_through_the_guard():
@@ -735,7 +828,9 @@ def test_guarded_writer_checks_before_touching_disk(dirs, monkeypatch):
         raise LocalPathNotAllowedError()
 
     monkeypatch.setattr(path_utils, 'resolve_allowed_path', refuse)
-    for writer, name in ((write_zip_to_local, 'a/x.zip'), (write_svg_to_local, 'b/x.svg')):
-        with pytest.raises(LocalPathNotAllowedError):
-            writer(b'x' if writer is write_zip_to_local else 'x', str(workdir / name))
-        assert not (workdir / name).parent.exists()
+    with pytest.raises(LocalPathNotAllowedError):
+        write_zip_to_local(b'x', str(workdir / 'a' / 'x.zip'))
+    with pytest.raises(LocalPathNotAllowedError):
+        write_svg_to_local('x', str(workdir / 'b' / 'x.svg'))
+    assert not (workdir / 'a').exists()
+    assert not (workdir / 'b').exists()
