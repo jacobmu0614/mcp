@@ -1,0 +1,741 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests that stdio local paths stay inside the allowed folders.
+
+Over stdio the caller is the local user's agent, which a prompt injection can
+steer, so tool arguments may name local paths only inside the allowed folders.
+These tests cover the read, write and ZIP-name cases, check the SVG line-break
+escape, and check that every server-side file write and read goes through the
+shared guard.
+
+Layout used by most tests: ``workdir`` is the only allowed folder; ``outside``
+holds a dummy canary file the server must never read (it is not a real secret).
+"""
+
+import ast
+import base64
+import io
+import json
+import os
+import pathlib
+import pytest
+import zipfile
+from awslabs.aws_healthomics_mcp_server import consts
+from awslabs.aws_healthomics_mcp_server.tools import workflow_linting
+from awslabs.aws_healthomics_mcp_server.tools.helper_tools import package_workflow
+from awslabs.aws_healthomics_mcp_server.utils import local_file_access, path_utils
+from awslabs.aws_healthomics_mcp_server.utils.aws_utils import create_zip_file
+from awslabs.aws_healthomics_mcp_server.utils.content_resolver import (
+    ContentInputType,
+    _read_local_directory,
+    _read_local_file,
+    detect_content_input_type,
+    resolve_bundle_content,
+    resolve_single_content,
+)
+from awslabs.aws_healthomics_mcp_server.utils.local_file_access import (
+    LocalFileAccessDisabledError,
+    LocalPathNotAllowedError,
+    configure_local_file_access,
+)
+from awslabs.aws_healthomics_mcp_server.utils.path_utils import (
+    resolve_allowed_path,
+    validate_zip_entry_name,
+    write_svg_to_local,
+    write_zip_to_local,
+)
+from awslabs.aws_healthomics_mcp_server.utils.validation_utils import validate_readme_input
+from awslabs.aws_healthomics_mcp_server.visualization.svg_builder import SVGBuilder
+from unittest.mock import AsyncMock, MagicMock, patch
+
+
+CANARY = 'HOMICS-READ-CANARY-9F3A'  # dummy marker, not a secret
+SAMPLE_WDL = 'version 1.0\nworkflow W {\n  call T\n}\ntask T {\n  command {\n    echo hi\n  }\n}\n'
+PACKAGE_ROOT = pathlib.Path(local_file_access.__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def dirs(tmp_path, monkeypatch):
+    """Create ``workdir`` (the only allowed folder) and ``outside`` with a canary."""
+    workdir = tmp_path / 'workdir'
+    outside = tmp_path / 'outside'
+    workdir.mkdir()
+    outside.mkdir()
+    (outside / 'credentials').write_text(f'[default]\nmarker = {CANARY}\n')
+    (outside / 'canary_rel.wdl').write_text(CANARY)
+    (outside / 'canary_rel').write_text(CANARY)
+    (workdir / 'main.wdl').write_text(SAMPLE_WDL)
+    monkeypatch.setattr(local_file_access, '_allowed_dirs', (workdir.resolve(),))
+    monkeypatch.setattr(local_file_access, '_unrestricted', False)
+    return workdir, outside
+
+
+async def _package(**overrides):
+    kwargs = {
+        'ctx': AsyncMock(),
+        'main_file_content': SAMPLE_WDL,
+        'main_file_name': 'main.wdl',
+        'additional_files': None,
+        'output_path': None,
+    }
+    kwargs.update(overrides)
+    return await package_workflow(**kwargs)
+
+
+def _zip_entries(b64: str) -> dict:
+    with zipfile.ZipFile(io.BytesIO(base64.b64decode(b64))) as zf:
+        return {name: zf.read(name).decode() for name in zf.namelist()}
+
+
+def _error_text(result) -> str:
+    if isinstance(result, str):
+        result = json.loads(result)
+    return result['error']
+
+
+# ---------------------------------------------------------------------------
+# Configuration: default folder, allowlist, modes, network gate
+# ---------------------------------------------------------------------------
+
+
+def test_default_folder_is_dedicated_not_cwd(tmp_path, monkeypatch):
+    """With no settings the only allowed folder is ~/.aws-healthomics-mcp/workdir."""
+    home = tmp_path / 'home'
+    home.mkdir()
+    monkeypatch.setenv('HOME', str(home))
+    monkeypatch.delenv(consts.LOCAL_FILE_ACCESS_ENV, raising=False)
+    monkeypatch.delenv(consts.ALLOWED_LOCAL_DIRS_ENV, raising=False)
+    monkeypatch.chdir('/')
+    configure_local_file_access('stdio')
+    expected = (home / '.aws-healthomics-mcp' / 'workdir').resolve()
+    assert local_file_access.get_allowed_local_dirs() == (expected,)
+    assert not local_file_access.is_local_file_access_unrestricted()
+    # The working directory (/ here) is not allowed, and relative paths use the folder.
+    with pytest.raises(LocalPathNotAllowedError):
+        resolve_allowed_path('/etc/hostname')
+    assert resolve_allowed_path('main.wdl') == expected / 'main.wdl'
+    # Configuring creates nothing on disk.
+    assert not expected.exists()
+
+
+def test_allowlist_setting(tmp_path, monkeypatch):
+    """HEALTHOMICS_ALLOWED_LOCAL_DIRS lists folders; relative entries are ignored."""
+    first, second = tmp_path / 'a', tmp_path / 'b'
+    first.mkdir()
+    second.mkdir()
+    home = tmp_path / 'home'
+    (home / 'wf').mkdir(parents=True)
+    monkeypatch.setenv('HOME', str(home))
+    value = os.pathsep.join([str(first), 'relative/dir', '', str(second), '~/wf'])
+    monkeypatch.setenv(consts.ALLOWED_LOCAL_DIRS_ENV, value)
+    monkeypatch.delenv(consts.LOCAL_FILE_ACCESS_ENV, raising=False)
+    configure_local_file_access('stdio')
+    assert local_file_access.get_allowed_local_dirs() == (
+        first.resolve(),
+        second.resolve(),
+        (home / 'wf').resolve(),
+    )
+    assert resolve_allowed_path(str(second / 'x.wdl')) == second.resolve() / 'x.wdl'
+    assert resolve_allowed_path('x.wdl') == first.resolve() / 'x.wdl'
+    with pytest.raises(LocalPathNotAllowedError):
+        resolve_allowed_path(str(tmp_path / 'x.wdl'))
+
+
+def test_no_access_mode(monkeypatch):
+    """no-access refuses every local path with its own message."""
+    monkeypatch.setenv(consts.LOCAL_FILE_ACCESS_ENV, 'no-access')
+    configure_local_file_access('stdio')
+    assert local_file_access.get_allowed_local_dirs() == ()
+    with pytest.raises(LocalPathNotAllowedError) as excinfo:
+        resolve_allowed_path('main.wdl')
+    assert str(excinfo.value) == consts.ERROR_LOCAL_FILE_ACCESS_OFF
+
+
+def test_unrestricted_mode_restores_old_behavior(tmp_path, monkeypatch):
+    """Unrestricted mode turns the folder check off; relative paths use the cwd again."""
+    monkeypatch.setenv(consts.LOCAL_FILE_ACCESS_ENV, 'Unrestricted')
+    monkeypatch.chdir(tmp_path)
+    configure_local_file_access('stdio')
+    assert local_file_access.is_local_file_access_unrestricted()
+    assert resolve_allowed_path('/etc/hostname') == pathlib.Path('/etc/hostname').resolve()
+    assert resolve_allowed_path('main.wdl') == tmp_path.resolve() / 'main.wdl'
+    # Traversal and null bytes are still refused.
+    with pytest.raises(ValueError, match='traversal'):
+        resolve_allowed_path('../x')
+
+
+def test_unknown_mode_falls_back_to_workdir(tmp_path, monkeypatch):
+    """A typo in the mode keeps confinement on."""
+    monkeypatch.setenv(consts.LOCAL_FILE_ACCESS_ENV, 'unrestriced')
+    monkeypatch.setenv(consts.ALLOWED_LOCAL_DIRS_ENV, str(tmp_path))
+    configure_local_file_access('stdio')
+    assert not local_file_access.is_local_file_access_unrestricted()
+    assert local_file_access.get_allowed_local_dirs() == (tmp_path.resolve(),)
+
+
+@pytest.mark.parametrize('transport', ['streamable-http', 'sse'])
+def test_network_gate_unchanged_even_if_unrestricted(monkeypatch, transport):
+    """Network transports stay disabled whatever the local settings say."""
+    monkeypatch.setenv(consts.LOCAL_FILE_ACCESS_ENV, 'unrestricted')
+    configure_local_file_access(transport)
+    assert not local_file_access.is_local_file_access_allowed()
+    assert not local_file_access.is_local_file_access_unrestricted()
+    with pytest.raises(LocalFileAccessDisabledError) as excinfo:
+        resolve_allowed_path('/tmp/x.zip')
+    assert str(excinfo.value) == consts.ERROR_LOCAL_FILE_ACCESS_DISABLED
+    assert not isinstance(excinfo.value, LocalPathNotAllowedError)
+
+
+def test_error_message_names_folders_not_the_path(dirs):
+    """The refusal says where files may go and how to allow more, not the path asked for."""
+    workdir, outside = dirs
+    with pytest.raises(LocalPathNotAllowedError) as excinfo:
+        resolve_allowed_path(str(outside / 'credentials'))
+    message = str(excinfo.value)
+    assert message == consts.ERROR_LOCAL_PATH_NOT_ALLOWED.format(workdir.resolve())
+    assert str(outside) not in message
+    assert consts.ALLOWED_LOCAL_DIRS_ENV in message
+
+
+# ---------------------------------------------------------------------------
+# Repro case 1: absolute-path WRITE
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_package_absolute_output_outside_refused(dirs):
+    """PackageAHOWorkflow(output_path=<abs outside>) is refused and writes nothing."""
+    _, outside = dirs
+    target = outside / 'ask1.zip'
+    result = await _package(output_path=str(target))
+    assert _error_text(result).startswith('Error writing packaged workflow: Local path is outside')
+    assert not target.exists()
+
+
+@pytest.mark.asyncio
+async def test_package_output_refused_before_reading_inputs(dirs):
+    """The output check runs before any input is resolved."""
+    _, outside = dirs
+    with patch(
+        'awslabs.aws_healthomics_mcp_server.tools.helper_tools.resolve_single_content'
+    ) as mock_resolve:
+        await _package(output_path=str(outside / 'x.zip'))
+    mock_resolve.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('name', ['x.pth', 'x.php', 'x', 'x.zip.pth', 'cron.d/job'])
+async def test_package_output_must_end_in_zip(dirs, name):
+    """A ZIP can only be written as a .zip file, even inside the allowed folder."""
+    workdir, _ = dirs
+    result = await _package(output_path=str(workdir / name))
+    assert _error_text(result) == (
+        'Error writing packaged workflow: Local output_path must end in .zip'
+    )
+    assert not (workdir / name).exists()
+
+
+@pytest.mark.asyncio
+async def test_timeline_absolute_output_outside_refused_before_aws(dirs):
+    """GenerateAHORunTimeline(output_path=<abs outside>) fails before any AWS call."""
+    from awslabs.aws_healthomics_mcp_server.tools.run_timeline import generate_run_timeline
+    from tests.test_helpers import MCPToolTestWrapper
+
+    _, outside = dirs
+    for name in ('timeline.svg', 'timeline.pth'):
+        with patch(
+            'awslabs.aws_healthomics_mcp_server.tools.run_timeline.get_omics_client'
+        ) as mock_client:
+            result = await MCPToolTestWrapper(generate_run_timeline).call(
+                MagicMock(error=AsyncMock()), run_id='0000000', output_path=str(outside / name)
+            )
+        assert 'Local path is outside' in _error_text(result)
+        mock_client.assert_not_called()
+        assert not (outside / name).exists()
+
+
+@pytest.mark.parametrize(
+    'writer, name', [(write_zip_to_local, 'x.zip'), (write_svg_to_local, 'x.svg')]
+)
+def test_write_helpers_refuse_outside_and_never_overwrite(dirs, writer, name):
+    """The shared writers refuse outside paths, existing files and symlinks."""
+    workdir, outside = dirs
+    data = b'PK' if writer is write_zip_to_local else '<svg/>'
+    with pytest.raises(LocalPathNotAllowedError):
+        writer(data, str(outside / name))
+    assert not (outside / name).exists()
+
+    existing = workdir / name
+    existing.write_text('original')
+    with pytest.raises(FileExistsError):
+        writer(data, str(existing))
+    assert existing.read_text() == 'original'
+
+    # A symlink inside the folder that points outside resolves outside: refused.
+    link = workdir / f'link-{name}'
+    link.symlink_to(outside / f'target-{name}')
+    with pytest.raises(LocalPathNotAllowedError):
+        writer(data, str(link))
+    assert not (outside / f'target-{name}').exists()
+
+
+# ---------------------------------------------------------------------------
+# Repro case 3: absolute-path READ through PackageAHOWorkflow and the linter
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_package_absolute_read_outside_refused(dirs):
+    """main_file_content=<abs outside> is refused without reading the file."""
+    _, outside = dirs
+    result = await _package(main_file_content=str(outside / 'credentials'))
+    assert _error_text(result).startswith('Error resolving main file content: Local path is')
+    assert CANARY not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+async def test_package_additional_file_read_outside_refused(dirs):
+    """An additional_files value naming an outside path is refused."""
+    _, outside = dirs
+    result = await _package(additional_files={'x.wdl': str(outside / 'credentials')})
+    assert 'Local path is outside' in _error_text(result)
+    assert CANARY not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+async def test_lint_absolute_read_outside_refused(dirs):
+    """LintAHOWorkflowDefinition(workflow_content=<abs outside>) is refused before the linter."""
+    _, outside = dirs
+    with patch.object(workflow_linting, 'get_linter') as mock_get_linter:
+        result = await workflow_linting.lint_workflow_definition(
+            ctx=AsyncMock(),
+            workflow_content=str(outside / 'credentials'),
+            workflow_format='wdl',
+            filename=None,
+        )
+    assert result['error'].startswith('Error resolving workflow content: Local path is outside')
+    assert CANARY not in json.dumps(result)
+    mock_get_linter.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_lint_bundle_outside_dir_refused(dirs):
+    """LintAHOWorkflowBundle(workflow_files=<outside dir>) is refused."""
+    _, outside = dirs
+    result = await workflow_linting.lint_workflow_bundle(
+        ctx=AsyncMock(),
+        workflow_files=str(outside),
+        workflow_format='wdl',
+        main_workflow_file='canary_rel.wdl',
+    )
+    assert 'Local path is outside' in result['error']
+    assert CANARY not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+async def test_base64_starting_with_slash_stays_inline(dirs):
+    """Inline base64 such as '/A==' is not mistaken for a path outside the folder."""
+    resolved = await resolve_single_content('/A==', mode='binary')
+    assert resolved.input_type == ContentInputType.INLINE_CONTENT
+    assert resolved.content == base64.b64decode('/A==')
+
+
+def test_outside_path_is_not_probed(dirs):
+    """Containment runs before any stat: an outside path is never looked at."""
+    _, outside = dirs
+    target = str(outside / 'credentials')
+    with (
+        patch('os.path.isfile', side_effect=AssertionError('probed')),
+        patch('os.path.isdir', side_effect=AssertionError('probed')),
+        patch('os.path.exists', side_effect=AssertionError('probed')),
+    ):
+        assert detect_content_input_type(target) == ContentInputType.LOCAL_FILE
+        with pytest.raises(LocalPathNotAllowedError):
+            _read_local_file(target, 'text', None)
+        with pytest.raises(LocalPathNotAllowedError):
+            _read_local_directory(str(outside), None)
+
+
+@pytest.mark.asyncio
+async def test_readme_and_definition_source_outside_refused(dirs):
+    """README and definition_source paths outside the folder are refused."""
+    _, outside = dirs
+    (outside / 'README.md').write_text(CANARY)
+    with pytest.raises(LocalPathNotAllowedError):
+        await validate_readme_input(AsyncMock(), str(outside / 'README.md'))
+    (outside / 'wf.zip').write_bytes(create_zip_file({'main.wdl': CANARY}))
+    with pytest.raises(LocalPathNotAllowedError):
+        await resolve_single_content(str(outside / 'wf.zip'), mode='binary')
+
+
+# ---------------------------------------------------------------------------
+# Nearby inputs: relative names, symlink, ~, file://
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_relative_names_resolve_in_folder_not_cwd(dirs, monkeypatch):
+    """A relative name no longer reads the file in the client's working directory."""
+    _, outside = dirs
+    monkeypatch.chdir(outside)  # the canary files sit in the cwd
+    # With a known suffix: looked up in the folder, so "File not found" there.
+    result = await _package(main_file_content='canary_rel.wdl')
+    assert _error_text(result).startswith('Error resolving main file content: File not found')
+    assert CANARY not in json.dumps(result)
+    # Without a suffix: not found in the folder, so it stays inline text.
+    entries = _zip_entries(await _package(main_file_content='canary_rel'))
+    assert entries == {'main.wdl': 'canary_rel'}
+
+
+@pytest.mark.asyncio
+async def test_symlink_out_of_folder_refused(dirs):
+    """A symlink in the folder that points outside is refused, alone or in a walk."""
+    workdir, outside = dirs
+    (workdir / 'link.wdl').symlink_to(outside / 'credentials')
+    result = await _package(main_file_content=str(workdir / 'link.wdl'))
+    assert 'Local path is outside' in _error_text(result)
+    result = await _package(main_file_content='link.wdl')
+    assert 'Local path is outside' in _error_text(result)
+
+    bundle = workdir / 'bundle'
+    bundle.mkdir()
+    (bundle / 'main.wdl').write_text(SAMPLE_WDL)
+    (bundle / 'leak.wdl').symlink_to(outside / 'credentials')
+    with pytest.raises(LocalPathNotAllowedError):
+        await resolve_bundle_content(str(bundle))
+
+    # A symlinked folder is not walked at all (os.walk does not follow it).
+    (bundle / 'leak.wdl').unlink()
+    (bundle / 'linked_dir').symlink_to(outside, target_is_directory=True)
+    resolved = await resolve_bundle_content(str(bundle))
+    assert resolved.files == {'main.wdl': SAMPLE_WDL}
+
+
+@pytest.mark.asyncio
+async def test_symlink_inside_folder_allowed(dirs):
+    """A symlink that stays inside the folder still works."""
+    workdir, _ = dirs
+    (workdir / 'alias.wdl').symlink_to(workdir / 'main.wdl')
+    entries = _zip_entries(await _package(main_file_content='alias.wdl'))
+    assert entries == {'main.wdl': SAMPLE_WDL}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('value_kind', ['tilde', 'file_url'])
+async def test_tilde_and_file_url_not_read(dirs, monkeypatch, value_kind):
+    """'~/...' is not expanded and 'file://...' is not a path: neither reads the canary."""
+    _, outside = dirs
+    home = outside / 'home'
+    (home / '.aws').mkdir(parents=True)
+    (home / '.aws' / 'credentials').write_text(CANARY)
+    monkeypatch.setenv('HOME', str(home))
+    value = (
+        '~/.aws/credentials'
+        if value_kind == 'tilde'
+        else 'file://' + str(home / '.aws' / 'credentials')
+    )
+    result = await _package(main_file_content=value)
+    assert CANARY not in json.dumps(result)
+    if isinstance(result, str) and not result.startswith('{'):
+        assert _zip_entries(result) == {'main.wdl': value}
+
+
+# ---------------------------------------------------------------------------
+# Repro case 2: names stored in the produced ZIP
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'name',
+    [
+        '<?php echo "HOMICS-POLYGLOT-9F3A"; ?>.wdl',
+        '/etc/cron.d/job',
+        '../outside.wdl',
+        'a/../../b.wdl',
+        'C:evil.wdl',
+        'dir\\..\\evil.wdl',
+        'line\nbreak.wdl',
+        'nel\x85.wdl',
+        'ls\u2028.wdl',
+        'nul\x00.wdl',
+        '',
+    ],
+)
+async def test_package_rejects_unsafe_entry_names(dirs, name):
+    """Unsafe names are refused as main_file_name and as additional_files keys."""
+    result = await _package(main_file_name=name)
+    assert _error_text(result).startswith('Error packaging workflow:')
+    result = await _package(additional_files={name: 'x'})
+    assert _error_text(result).startswith('Error packaging workflow:')
+
+
+@pytest.mark.asyncio
+async def test_package_allows_real_workflow_names(dirs):
+    """Spaces, nested folders and ordinary extensions are allowed (WARP uses spaces)."""
+    names = {
+        'tasks/align reads.wdl': 'task A {}',
+        'conf/base.config': 'x',
+        'bin/run_step.py': 'print(1)',
+        'shell.php': 'not run by this server',
+    }
+    entries = _zip_entries(await _package(additional_files=names))
+    assert set(entries) == {'main.wdl', *names}
+
+
+def test_validate_zip_entry_name_messages():
+    """The messages match the existing ZIP extraction checks."""
+    with pytest.raises(ValueError, match='Path traversal detected in ZIP entry'):
+        validate_zip_entry_name('../x')
+    with pytest.raises(ValueError, match='Absolute path detected in ZIP entry'):
+        validate_zip_entry_name('/x')
+    with pytest.raises(ValueError, match='Invalid character'):
+        validate_zip_entry_name('<x>')
+
+
+# ---------------------------------------------------------------------------
+# Repro case 4: line breaks in the timeline SVG
+# ---------------------------------------------------------------------------
+
+LINE_BREAKS = ['\n', '\r', '\r\n', '\x85', '\u2028', '\u2029']
+
+
+@pytest.mark.parametrize('brk', LINE_BREAKS)
+def test_svg_escape_removes_every_line_break(brk):
+    """No caller text can start a new line in the SVG file."""
+    name = f'x{brk}import os; os.system("id"){brk}y'
+    escaped = SVGBuilder(width=100, height=100)._escape(name)
+    assert len(escaped.splitlines()) == 1
+    builder = SVGBuilder(width=100, height=100)
+    builder.add_title(name)
+    builder.add_text(1, 1, name)
+    builder.add_rect(1, 1, 1, 1, '#000', tooltip=f'{name}\nStart: now')
+    for line in builder.build().splitlines():
+        assert not line.lstrip().startswith('import')
+
+
+@pytest.mark.asyncio
+async def test_timeline_with_injected_task_name_written_safely(dirs):
+    """A task name with a line break is written as one line, to a .svg in the folder."""
+    from awslabs.aws_healthomics_mcp_server.tools.run_timeline import generate_run_timeline
+    from tests.test_helpers import MCPToolTestWrapper
+    from tests.test_run_timeline_output import _build_timeline_mocks
+
+    workdir, _ = dirs
+    mock_omics_client, _unused, ctx = _build_timeline_mocks()
+    event = {
+        'name': 'x\nimport this\ny\u2028import this',
+        'cpus': 4,
+        'memory': 8,
+        'instanceType': 'omics.m.xlarge',
+        'creationTime': '2024-01-01T10:00:00Z',
+        'startTime': '2024-01-01T10:01:00Z',
+        'stopTime': '2024-01-01T10:05:00Z',
+        'status': 'COMPLETED',
+        'metrics': {},
+    }
+    module = 'awslabs.aws_healthomics_mcp_server.tools.run_timeline'
+    with (
+        patch(f'{module}.get_omics_client', return_value=mock_omics_client),
+        patch(
+            f'{module}.get_run_manifest_logs_internal',
+            new_callable=AsyncMock,
+            return_value={'events': [{'message': json.dumps(event)}]},
+        ),
+    ):
+        result = await MCPToolTestWrapper(generate_run_timeline).call(
+            ctx, run_id='test-run', output_path='timeline.svg'
+        )
+    assert json.loads(result)['status'] == 'success'
+    written = (workdir / 'timeline.svg').read_text(encoding='utf-8')
+    assert 'x&#10;import this&#10;y&#8232;import this' in written
+    assert not any(line.startswith('import') for line in written.splitlines())
+
+
+# ---------------------------------------------------------------------------
+# Legitimate use inside the allowed folder still works
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_workflow_folder_inside_packages_and_lints(dirs):
+    """A workflow folder inside the allowed folder packages and lints as before."""
+    workdir, _ = dirs
+    wf = workdir / 'my workflow'
+    (wf / 'tasks').mkdir(parents=True)
+    (wf / 'main.wdl').write_text(SAMPLE_WDL)
+    (wf / 'tasks' / 'align.wdl').write_text('version 1.0\ntask A { command {} }\n')
+
+    result = await _package(
+        main_file_content=str(wf / 'main.wdl'),
+        additional_files={'tasks/align.wdl': 'my workflow/tasks/align.wdl'},
+        output_path='out/wf.zip',
+    )
+    summary = json.loads(result)
+    assert summary['status'] == 'success'
+    assert summary['output_path'] == str(workdir.resolve() / 'out' / 'wf.zip')
+    with zipfile.ZipFile(workdir / 'out' / 'wf.zip') as zf:
+        assert zf.read('main.wdl').decode() == SAMPLE_WDL
+        assert zf.read('tasks/align.wdl').decode().startswith('version 1.0')
+
+    # The real miniwdl linter runs on the file in the folder.
+    lint = await workflow_linting.lint_workflow_definition(
+        ctx=AsyncMock(),
+        workflow_content=str(wf / 'main.wdl'),
+        workflow_format='wdl',
+        filename='main.wdl',
+    )
+    assert lint['status'] == 'success', lint
+    assert lint['linter'] == 'miniwdl'
+    assert 'Return code: 0' in lint['raw_output'], lint['raw_output']
+
+    bundle = await workflow_linting.lint_workflow_bundle(
+        ctx=AsyncMock(),
+        workflow_files=str(wf),
+        workflow_format='wdl',
+        main_workflow_file='main.wdl',
+    )
+    assert bundle['status'] == 'success', bundle
+    assert sorted(bundle['files_processed']) == ['main.wdl', 'tasks/align.wdl']
+
+
+# ---------------------------------------------------------------------------
+# Meta-tests: every write and read goes through the guard
+# ---------------------------------------------------------------------------
+
+# Calls that open, create or change files. Bare names match any receiver;
+# the second set only matches os.<name>(...) or shutil.<name>(...).
+_FILE_CALLS = {
+    'open',
+    'write_text',
+    'write_bytes',
+    'mkdir',
+    'makedirs',
+    'touch',
+    'symlink_to',
+    'hardlink_to',
+    'NamedTemporaryFile',
+    'TemporaryDirectory',
+    'mkstemp',
+    'mkdtemp',
+}
+_OS_FILE_CALLS = {
+    'rename',
+    'replace',
+    'remove',
+    'unlink',
+    'rmdir',
+    'copy',
+    'copy2',
+    'copyfile',
+    'copytree',
+    'move',
+    'symlink',
+    'link',
+}
+
+# Every function that writes, and why it is safe. The test fails if one is added.
+_ALLOWED_WRITES = {
+    ('utils/path_utils.py', '_write_new_local_file'): 'the guarded writer',
+    ('tools/workflow_linting.py', '_run_linter_module'): 'server-made temp folder',
+    ('tools/workflow_linting.py', 'lint_workflow'): 'server-made temp file',
+    ('tools/workflow_linting.py', 'lint_workflow_bundle'): (
+        'server-made temp folder; entries are checked to stay inside it'
+    ),
+}
+
+# Every function that opens a file for reading, and the guard it must call.
+_CALLER_PATH_READERS = {
+    ('utils/content_resolver.py', '_read_local_file'),
+    ('utils/content_resolver.py', '_read_local_directory'),
+    ('utils/validation_utils.py', 'validate_readme_input'),
+}
+_OTHER_READERS = {
+    # The JWT role registry file named by the operator's startup setting.
+    ('mechanisms/role_resolver.py', 'get_record'),
+}
+
+
+def _open_mode(call):
+    if len(call.args) >= 2:
+        arg = call.args[1]
+        return arg.value if isinstance(arg, ast.Constant) else None
+    for kw in call.keywords:
+        if kw.arg == 'mode':
+            return kw.value.value if isinstance(kw.value, ast.Constant) else None
+    return 'r'
+
+
+# Markers added to a function's call names; '<...>' never collides with a real name.
+_READS = '<opens-for-read>'
+_WRITES = '<writes-file>'
+
+
+def _file_calls():
+    """Return {(module, function): {called names, plus _READS/_WRITES}} for the package."""
+    found = {}
+    for path in sorted(PACKAGE_ROOT.rglob('*.py')):
+        rel = path.relative_to(PACKAGE_ROOT).as_posix()
+        for func in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
+            if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for call in ast.walk(func):
+                if not isinstance(call, ast.Call):
+                    continue
+                target = call.func
+                name = (
+                    target.attr if isinstance(target, ast.Attribute) else getattr(target, 'id', '')
+                )
+                receiver = getattr(getattr(target, 'value', None), 'id', None)
+                entry = found.setdefault((rel, func.name), set())
+                entry.add(name)
+                if name == 'open' and receiver not in ('os',):
+                    mode = _open_mode(call)
+                    reads = isinstance(mode, str) and not any(c in mode for c in 'wax+')
+                    entry.add(_READS if reads else _WRITES)
+                elif name in _FILE_CALLS or (
+                    receiver in ('os', 'shutil') and name in _OS_FILE_CALLS | {'open'}
+                ):
+                    entry.add(_WRITES)
+    return found
+
+
+def test_every_server_write_goes_through_the_guard():
+    """Static scan: the only file writes are the guarded writer and lint temp files."""
+    writes = {key for key, names in _file_calls().items() if _WRITES in names}
+    assert writes == set(_ALLOWED_WRITES)
+
+
+def test_every_local_reader_calls_the_guard():
+    """Static scan: each function that reads a caller-named path calls the guard."""
+    calls = _file_calls()
+    readers = {key for key, names in calls.items() if _READS in names}
+    assert readers == _CALLER_PATH_READERS | _OTHER_READERS
+    for key in _CALLER_PATH_READERS:
+        assert 'resolve_allowed_path' in calls[key], key
+
+
+def test_guarded_writer_checks_before_touching_disk(dirs, monkeypatch):
+    """Runtime: the writers call resolve_allowed_path before mkdir or open."""
+    workdir, _ = dirs
+
+    def refuse(_path):
+        raise LocalPathNotAllowedError()
+
+    monkeypatch.setattr(path_utils, 'resolve_allowed_path', refuse)
+    for writer, name in ((write_zip_to_local, 'a/x.zip'), (write_svg_to_local, 'b/x.svg')):
+        with pytest.raises(LocalPathNotAllowedError):
+            writer(b'x' if writer is write_zip_to_local else 'x', str(workdir / name))
+        assert not (workdir / name).parent.exists()

@@ -494,6 +494,8 @@ uv run -m awslabs.aws_healthomics_mcp_server.server
 - `AWS_PROFILE` - AWS profile for authentication
 - `FASTMCP_LOG_LEVEL` - Server logging level (default: WARNING)
 - `HEALTHOMICS_DEFAULT_MAX_RESULTS` - Default maximum number of results for paginated API calls (default: 10)
+- `HEALTHOMICS_ALLOWED_LOCAL_DIRS` - Folders (absolute paths separated by `:`, `;` on Windows) that tool arguments may read from or write to over stdio (default: `~/.aws-healthomics-mcp/workdir`). See [Local file paths](#local-file-paths)
+- `HEALTHOMICS_LOCAL_FILE_ACCESS` - `workdir` (default: confine local paths to the allowed folders), `no-access` (refuse local paths), or `unrestricted` (no folder check)
 
 #### Genomics File Search Configuration
 
@@ -691,7 +693,16 @@ MCP_TRANSPORT=sse uv run -m awslabs.aws_healthomics_mcp_server.server
 
 ### Local file paths
 
-Some tool arguments accept a path on the server host: `main_file_content`, `additional_files`, and `output_path` (`PackageAHOWorkflow`), `definition_source` and `readme` (`CreateAHOWorkflow`, `CreateAHOWorkflowVersion`), `output_path` (`GenerateAHORunTimeline`), and the inputs of the lint tools. Local paths are supported only over `stdio`, where the caller is the local user who launched the server; `stdio` behavior is unchanged.
+Some tool arguments accept a path on the server host: `main_file_content`, `additional_files`, and `output_path` (`PackageAHOWorkflow`), `definition_source` and `readme` (`CreateAHOWorkflow`, `CreateAHOWorkflowVersion`), `output_path` (`GenerateAHORunTimeline`), and the inputs of the lint tools. Local paths are supported only over `stdio`, where the caller is the local user who launched the server.
+
+Over `stdio`, local paths must be inside an allowed folder, because the agent that chooses the arguments can be steered by text it reads (prompt injection):
+
+- **Default folder:** `~/.aws-healthomics-mcp/workdir`. It is not the server's working directory, which the MCP client chooses and may be `/` or your home folder. The folder is not created for you; create it and put workflow files there, or allow another folder.
+- **Allow other folders:** set `HEALTHOMICS_ALLOWED_LOCAL_DIRS` to absolute folder paths separated by `:` (`;` on Windows), for example `HEALTHOMICS_ALLOWED_LOCAL_DIRS=/home/me/workflows:/data/pipelines`. This replaces the default folder. Relative paths in tool arguments are resolved against the first folder listed.
+- **Turn the folder check off:** `HEALTHOMICS_LOCAL_FILE_ACCESS=unrestricted` restores the earlier behavior (any path the user can read or write; relative paths resolve against the working directory). `HEALTHOMICS_LOCAL_FILE_ACCESS=no-access` refuses every local path. The default is `workdir`.
+- **Checked on the resolved path:** symlinks are followed before the check, so a link inside the folder that points outside is refused, and every file found in a directory is checked. `~` is not expanded. Nothing outside the allowed folders is read or even checked for existence.
+- **Writes:** `output_path` must end in `.zip` (`PackageAHOWorkflow`) or `.svg` (`GenerateAHORunTimeline`), and an existing file is never overwritten.
+- **ZIP entry names:** `main_file_name` and the keys of `additional_files` must be relative paths without `..`, backslashes, control or line-break characters, `<` or `>`. Spaces are allowed.
 
 Over `streamable-http` and `sse`, single- or multi-tenant, tools never read or write a caller-selected local path:
 

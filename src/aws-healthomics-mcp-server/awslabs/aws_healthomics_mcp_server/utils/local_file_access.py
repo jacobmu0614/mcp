@@ -23,16 +23,33 @@ must never select a server-local path to read or write.
 Local file access is disabled until :func:`configure_local_file_access` enables
 it at startup for ``stdio``. Code that imports and calls the tools directly
 therefore cannot reach the local filesystem by accident.
+
+Over ``stdio`` the caller is the local user's agent, which a prompt injection can
+steer. So even there, paths are confined to allowed folders: by default one
+dedicated working folder (``~/.aws-healthomics-mcp/workdir``), or the folders
+listed in ``HEALTHOMICS_ALLOWED_LOCAL_DIRS``. ``HEALTHOMICS_LOCAL_FILE_ACCESS``
+selects ``workdir`` (default), ``no-access`` or ``unrestricted``. The check itself
+lives in :func:`path_utils.resolve_allowed_path`.
 """
 
 import os
 import re
 from awslabs.aws_healthomics_mcp_server.consts import (
+    ALLOWED_LOCAL_DIRS_ENV,
+    DEFAULT_LOCAL_WORKDIR_PARTS,
     ERROR_LOCAL_FILE_ACCESS_DISABLED,
+    ERROR_LOCAL_FILE_ACCESS_OFF,
+    ERROR_LOCAL_PATH_NOT_ALLOWED,
+    LOCAL_FILE_ACCESS_ENV,
+    LOCAL_FILE_ACCESS_MODES,
+    LOCAL_FILE_ACCESS_NO_ACCESS,
+    LOCAL_FILE_ACCESS_UNRESTRICTED,
+    LOCAL_FILE_ACCESS_WORKDIR,
     LOCAL_TRANSPORTS,
 )
 from loguru import logger
-from typing import Optional
+from pathlib import Path
+from typing import Optional, Tuple
 
 
 # File suffixes that make a whitespace-free relative string a path attempt
@@ -46,6 +63,12 @@ _RELATIVE_PATH_PATTERN = re.compile(r'[A-Za-z0-9._~/\\-]+')
 # Fail closed: disabled until server startup enables it for stdio.
 _local_file_access_allowed = False
 
+# Resolved folders that local paths must stay inside, and the escape hatch that
+# turns the check off. The first folder is the base for relative paths. Empty
+# until startup, so a direct import that enables access still allows nothing.
+_allowed_dirs: Tuple[Path, ...] = ()
+_unrestricted = False
+
 
 class LocalFileAccessDisabledError(ValueError):
     """Raised when a tool argument names a local path and local access is disabled.
@@ -54,23 +77,115 @@ class LocalFileAccessDisabledError(ValueError):
     normal tool failure.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, message: Optional[str] = None) -> None:
         """Create the error with a fixed message that does not echo the path."""
-        super().__init__(ERROR_LOCAL_FILE_ACCESS_DISABLED)
+        super().__init__(message or ERROR_LOCAL_FILE_ACCESS_DISABLED)
+
+
+class LocalPathNotAllowedError(LocalFileAccessDisabledError):
+    """Raised when a local path resolves outside the allowed folders.
+
+    Subclasses :class:`LocalFileAccessDisabledError` so every handler that already
+    rejects a local path before doing any work handles this the same way.
+    """
+
+    def __init__(self) -> None:
+        """Create the error naming the allowed folders, never the requested path."""
+        if _allowed_dirs:
+            super().__init__(
+                ERROR_LOCAL_PATH_NOT_ALLOWED.format(', '.join(str(d) for d in _allowed_dirs))
+            )
+        else:
+            super().__init__(ERROR_LOCAL_FILE_ACCESS_OFF)
+
+
+def default_local_workdir() -> Path:
+    """Return the dedicated default folder, ``~/.aws-healthomics-mcp/workdir``.
+
+    A home folder rather than the shared temp folder, so another local user cannot
+    create it first, and rather than the process working directory, which the
+    launching client picks and may be ``/``.
+    """
+    return Path.home().joinpath(*DEFAULT_LOCAL_WORKDIR_PARTS)
+
+
+def _parse_mode(raw: Optional[str]) -> str:
+    """Return the configured mode; unknown values fall back to ``workdir``."""
+    mode = (raw or '').strip().casefold() or LOCAL_FILE_ACCESS_WORKDIR
+    if mode not in LOCAL_FILE_ACCESS_MODES:
+        logger.warning(
+            f'Unknown {LOCAL_FILE_ACCESS_ENV} value {raw!r}; using {LOCAL_FILE_ACCESS_WORKDIR}. '
+            f'Valid values: {", ".join(LOCAL_FILE_ACCESS_MODES)}'
+        )
+        return LOCAL_FILE_ACCESS_WORKDIR
+    return mode
+
+
+def _parse_allowed_dirs(raw: Optional[str]) -> Tuple[Path, ...]:
+    """Resolve the allowed folders, or the default working folder when unset.
+
+    Entries are absolute paths separated by ``os.pathsep``; ``~`` is expanded
+    because the operator, not a tool argument, writes this value. Relative
+    entries are ambiguous and are dropped with a warning.
+    """
+    if raw is None or raw.strip() == '':
+        try:
+            return (default_local_workdir().resolve(),)
+        except (RuntimeError, KeyError, OSError) as e:
+            # No home folder: fail closed with no allowed folder.
+            logger.warning(f'Cannot locate the default local working folder: {e}')
+            return ()
+    dirs = []
+    for entry in raw.split(os.pathsep):
+        entry = entry.strip()
+        if not entry:
+            continue
+        path = Path(entry).expanduser()
+        if not path.is_absolute():
+            logger.warning(f'Ignoring relative folder in {ALLOWED_LOCAL_DIRS_ENV}: {entry!r}')
+            continue
+        dirs.append(path.resolve())
+    return tuple(dirs)
 
 
 def configure_local_file_access(transport: str) -> None:
     """Allow local file paths in tool arguments only for the ``stdio`` transport.
 
-    Must be called at startup before any transport serves a request.
+    Must be called at startup before any transport serves a request. For stdio it
+    also reads :data:`LOCAL_FILE_ACCESS_ENV` and :data:`ALLOWED_LOCAL_DIRS_ENV`
+    to set the folders that local paths must stay inside.
 
     Args:
         transport: The resolved transport mode.
     """
-    global _local_file_access_allowed
+    global _local_file_access_allowed, _allowed_dirs, _unrestricted
     _local_file_access_allowed = transport in LOCAL_TRANSPORTS
-    state = 'enabled' if _local_file_access_allowed else 'disabled'
-    logger.info(f'Local file paths in tool arguments: {state} (transport={transport})')
+    _allowed_dirs = ()
+    _unrestricted = False
+    if _local_file_access_allowed:
+        mode = _parse_mode(os.environ.get(LOCAL_FILE_ACCESS_ENV))
+        if mode == LOCAL_FILE_ACCESS_UNRESTRICTED:
+            _unrestricted = True
+        elif mode == LOCAL_FILE_ACCESS_WORKDIR:
+            _allowed_dirs = _parse_allowed_dirs(os.environ.get(ALLOWED_LOCAL_DIRS_ENV))
+        scope = (
+            'any folder'
+            if _unrestricted
+            else ', '.join(str(d) for d in _allowed_dirs) or LOCAL_FILE_ACCESS_NO_ACCESS
+        )
+        logger.info(f'Local file paths in tool arguments: enabled inside {scope} (stdio)')
+    else:
+        logger.info(f'Local file paths in tool arguments: disabled (transport={transport})')
+
+
+def is_local_file_access_unrestricted() -> bool:
+    """Return whether the operator turned off folder confinement."""
+    return _unrestricted
+
+
+def get_allowed_local_dirs() -> Tuple[Path, ...]:
+    """Return the resolved allowed folders; the first is the base for relative paths."""
+    return _allowed_dirs
 
 
 def is_local_file_access_allowed() -> bool:
@@ -88,22 +203,37 @@ def require_local_file_access() -> None:
         raise LocalFileAccessDisabledError()
 
 
-def require_local_output_access(output_path: Optional[str]) -> None:
-    """Raise if ``output_path`` names a local destination and local access is disabled.
+def require_local_output_access(
+    output_path: Optional[str], required_suffix: Optional[str] = None
+) -> None:
+    """Raise if ``output_path`` names a local destination the server may not write.
 
-    Tools call this before any other work so a network caller's local
-    ``output_path`` fails without reading inputs or calling AWS. ``None``,
-    non-string defaults, and ``s3://`` destinations are always allowed.
+    Tools call this before any other work so a disallowed local ``output_path``
+    fails without reading inputs or calling AWS. ``None``, non-string defaults,
+    and ``s3://`` destinations are always allowed. The write helpers in
+    ``path_utils`` repeat these checks when they write.
 
     Args:
         output_path: The caller-supplied output destination, or ``None``.
+        required_suffix: File suffix a local destination must end in (``.zip``).
 
     Raises:
         LocalFileAccessDisabledError: If ``output_path`` is local and local file
-            access is disabled.
+            access is disabled, or (as :class:`LocalPathNotAllowedError`) it is
+            outside the allowed folders.
+        ValueError: If the path is invalid or lacks ``required_suffix``.
     """
     if isinstance(output_path, str) and not output_path.startswith('s3://'):
         require_local_file_access()
+        # Deferred import: path_utils imports this module.
+        from awslabs.aws_healthomics_mcp_server.utils.path_utils import (
+            check_output_suffix,
+            resolve_allowed_path,
+        )
+
+        resolved = resolve_allowed_path(output_path)
+        if required_suffix is not None:
+            check_output_suffix(resolved, required_suffix)
 
 
 def looks_like_local_path(value: str) -> bool:

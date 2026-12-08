@@ -18,6 +18,7 @@ import base64
 import io
 import os
 import pytest
+import tempfile
 import zipfile
 from awslabs.aws_healthomics_mcp_server.utils.content_resolver import (
     ContentInputType,
@@ -27,6 +28,7 @@ from awslabs.aws_healthomics_mcp_server.utils.content_resolver import (
     resolve_bundle_content,
     resolve_single_content,
 )
+from awslabs.aws_healthomics_mcp_server.utils.local_file_access import looks_like_local_path
 from awslabs.aws_healthomics_mcp_server.utils.path_utils import (
     validate_local_path,
     validate_s3_uri_format,
@@ -109,8 +111,11 @@ class TestContentInputTypeDetection:
 
         **Validates: Requirements Content Input Type Detection**
         """
-        # Filter out strings that happen to be existing paths
+        # Filter out strings that happen to be existing paths, and strings that
+        # plainly look like a local path (those are LOCAL_FILE over stdio so a
+        # missing or disallowed path gets a clear error).
         assume(not os.path.exists(content))
+        assume(not looks_like_local_path(content))
         result = detect_content_input_type(content)
         assert result == ContentInputType.INLINE_CONTENT
 
@@ -464,6 +469,7 @@ class TestInlineContentPassthrough:
         Lint Workflow Definition, Package Workflow**
         """
         assume(not os.path.exists(content))
+        assume(not looks_like_local_path(content))
 
         resolved = await resolve_single_content(content, mode='text')
         assert resolved.content == content
@@ -1198,8 +1204,9 @@ class TestCoverageGaps:
             _read_local_directory,
         )
 
+        missing = os.path.join(tempfile.gettempdir(), 'nonexistent', 'path', 'does-not-exist')
         with pytest.raises(FileNotFoundError, match='File not found'):
-            _read_local_directory('/nonexistent/path/that/does/not/exist', None)
+            _read_local_directory(missing, None)
 
     @patch('awslabs.aws_healthomics_mcp_server.utils.aws_utils.get_aws_session')
     def test_s3_prefix_skips_directory_marker(self, mock_get_session: MagicMock) -> None:
